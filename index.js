@@ -94,6 +94,17 @@ async function findFlowPage(browser) {
     flowPage = await browser.newPage();
     await flowPage.goto("https://flow.google.com/", { waitUntil: "domcontentloaded", timeout: 45000 });
   }
+  // Ensure we are inside an active project, not stranded on the landing page
+  if (!flowPage.url().includes("/project/")) {
+    try {
+      await flowPage.evaluate(() => {
+        const btns = Array.from(document.querySelectorAll("button, a, div[role='button']"));
+        const newBtn = btns.find(b => b.innerText && b.innerText.includes("New project"));
+        if (newBtn) newBtn.click();
+      });
+      await new Promise(r => setTimeout(r, 3500));
+    } catch {}
+  }
   return flowPage;
 }
 
@@ -785,6 +796,57 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     };
   }
 
+async function clickFlowSubmit(flowPage) {
+  const deadline = Date.now() + 6000;
+  let targetRect = null;
+  while (Date.now() < deadline) {
+    targetRect = await flowPage.evaluate(() => {
+      const candidates = Array.from(document.querySelectorAll("button")).filter(b => {
+        const r = b.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || b.disabled) return false;
+        const aria = (b.getAttribute("aria-label") || "").toLowerCase();
+        const txt = (b.innerText || "").toLowerCase();
+        const type = (b.getAttribute("type") || "").toLowerCase();
+        return aria.includes("start generation") || aria.includes("generation") ||
+               txt.includes("arrow_forward") || type === "submit";
+      });
+      // Prefer the explicit Start generation / submit button inside the prompt box
+      const best = candidates.find(b => (b.getAttribute("aria-label") || "").toLowerCase().includes("start generation"))
+        || candidates.find(b => (b.getAttribute("type") || "").toLowerCase() === "submit")
+        || candidates[candidates.length - 1];
+      if (!best) return null;
+      best.scrollIntoView({ block: "center", inline: "center" });
+      const r = best.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, aria: best.getAttribute("aria-label") || "", txt: (best.innerText || "").trim() };
+    });
+    if (targetRect) break;
+    await new Promise(r => setTimeout(r, 250));
+  }
+
+  if (!targetRect) {
+    // Last-resort Enter inside editor
+    await flowPage.keyboard.press("Enter");
+    return { clicked: false, fallback: "enter" };
+  }
+
+  // Real trusted mouse click so Angular Material + ProseMirror accept it
+  await flowPage.mouse.click(targetRect.x, targetRect.y);
+  await new Promise(r => setTimeout(r, 1200));
+
+  const stillHasText = await flowPage.evaluate(() => {
+    const ed = document.querySelector(".ProseMirror");
+    return !!(ed && (ed.innerText || "").trim().length > 10);
+  });
+  if (stillHasText) {
+    await flowPage.evaluate(() => {
+      const btn = document.querySelector("button[aria-label='Start generation'], button[type='submit']");
+      if (btn && !btn.disabled) btn.click();
+    });
+    await new Promise(r => setTimeout(r, 800));
+  }
+  return { clicked: true, via: targetRect.aria || targetRect.txt || "submit" };
+}
+
   if (name === "labs_generate_video") {
     const prompt = args.prompt;
     const aspectRatio = args.aspectRatio || "16:9";
@@ -845,17 +907,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       await new Promise(r => setTimeout(r, 800));
 
-      // 3. Click generate button
-      await flowPage.evaluate(() => {
-        const buttons = Array.from(document.querySelectorAll("button"));
-        const sendBtn = buttons.find(b => {
-          const aria = b.getAttribute("aria-label");
-          return (aria && aria.toLowerCase().includes("generation")) || b.innerText.includes("arrow_forward");
-        });
-        if (sendBtn && !sendBtn.disabled) {
-          sendBtn.click();
-        }
-      });
+      // 3. Click generate button using trusted CDP mouse click
+      await clickFlowSubmit(flowPage);
 
       // 4. Handle approval modal/button if present
       await new Promise(r => setTimeout(r, 2500));
@@ -912,34 +965,80 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const flowPage = await findFlowPage(browser);
       await flowPage.waitForSelector(".ProseMirror", { timeout: 20000 });
 
+      const existingImgs = await flowPage.evaluate(() =>
+        Array.from(document.querySelectorAll("img"))
+          .filter(img => img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256 && img.src)
+          .map(img => img.src)
+      );
+
       const fullImagePrompt = `Generate a high resolution ${aspectRatio} image: ${prompt}`;
       await flowPage.evaluate((pText) => {
         const editor = document.querySelector(".ProseMirror");
         editor.focus();
         document.execCommand("selectAll", false, null);
         document.execCommand("insertText", false, pText);
+        editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: pText }));
       }, fullImagePrompt);
 
-      await new Promise(r => setTimeout(r, 800));
+      await new Promise(r => setTimeout(r, 1000));
 
+      const submitInfo = await clickFlowSubmit(flowPage);
+
+      // Handle approval modal if present
+      await new Promise(r => setTimeout(r, 2000));
       await flowPage.evaluate(() => {
-        const buttons = Array.from(document.querySelectorAll("button"));
-        const sendBtn = buttons.find(b => {
-          const aria = b.getAttribute("aria-label");
-          return (aria && aria.toLowerCase().includes("generation")) || b.innerText.includes("arrow_forward");
+        const allElements = Array.from(document.querySelectorAll("button, div[role='button']"));
+        const approveBtn = allElements.find(el => {
+          const t = (el.innerText || "").trim();
+          return t === "Approve" || t === "Always approve";
         });
-        if (sendBtn && !sendBtn.disabled) sendBtn.click();
+        if (approveBtn) approveBtn.click();
       });
 
-      // Wait for image render
-      await new Promise(r => setTimeout(r, 8000));
-      await flowPage.screenshot({ path: outputPath });
+      // Poll up to 75s for a newly generated high-res image and download its actual bytes
+      let newSrc = null;
+      const pollDeadline = Date.now() + 75000;
+      while (Date.now() < pollDeadline) {
+        newSrc = await flowPage.evaluate((seen) => {
+          const seenSet = new Set(seen);
+          const imgs = Array.from(document.querySelectorAll("img"))
+            .filter(img => img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256 && img.src && !seenSet.has(img.src));
+          return imgs.length > 0 ? imgs[imgs.length - 1].src : null;
+        }, existingImgs);
+        if (newSrc) break;
+        await new Promise(r => setTimeout(r, 2000));
+      }
 
+      if (newSrc) {
+        const dataUrl = await flowPage.evaluate(async (url) => {
+          const resp = await fetch(url);
+          const blob = await resp.blob();
+          return await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = reject;
+            reader.readAsDataURL(blob);
+          });
+        }, newSrc);
+        const b64 = String(dataUrl).replace(/^data:[^;]+;base64,/, "");
+        fs.writeFileSync(outputPath, Buffer.from(b64, "base64"));
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Generated high-resolution image via Google Flow (Nano Banana 2 / Imagen 3):\nPrompt: "${prompt}"\nAspect Ratio: ${aspectRatio}\nSubmitted via: ${submitInfo.via || submitInfo.fallback}\nResult saved: ${outputPath}`
+            }
+          ]
+        };
+      }
+
+      await flowPage.screenshot({ path: outputPath });
       return {
+        isError: true,
         content: [
           {
             type: "text",
-            text: `Generated high-resolution image via Google Flow (Nano Banana 2 / Imagen 3):\nPrompt: "${prompt}"\nAspect Ratio: ${aspectRatio}\nResult saved: ${outputPath}`
+            text: `Submitted prompt to Google Flow (${submitInfo.via || submitInfo.fallback}), but no new rendered image appeared within 75s. Saved status snapshot for inspection: ${outputPath}`
           }
         ]
       };
