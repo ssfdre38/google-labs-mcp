@@ -27,9 +27,9 @@ function findFFmpeg() {
     if (fs.existsSync(c)) return c;
   }
 
-  const { execSync } = require("child_process");
+  const { execFileSync } = require("child_process");
   try {
-    const out = execSync("where.exe ffmpeg", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 });
+    const out = execFileSync("where.exe", ["ffmpeg"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 });
     const lines = out.split("\r\n").map(l => l.trim()).filter(Boolean);
     if (lines.length > 0) return lines[0];
   } catch {}
@@ -622,7 +622,7 @@ function stitchVideoSequence({
     fs.mkdirSync(outputDir, { recursive: true });
   }
 
-  const { execSync } = require("child_process");
+  const { execFileSync } = require("child_process");
 
   if (transition === "cut") {
     const concatListFile = path.join(outputDir, `concat_manifest_${Date.now()}.txt`);
@@ -630,25 +630,18 @@ function stitchVideoSequence({
     fs.writeFileSync(concatListFile, fileEntries, "utf8");
 
     try {
-      let cmd;
-      if (soundtrackPath && fs.existsSync(soundtrackPath)) {
-        cmd = `"${ffmpegPath}" -y -f concat -safe 0 -i "${concatListFile}" -i "${soundtrackPath}" -map 0:v:0 -map 1:a:0? -c:v copy -c:a aac -b:a 192k -shortest "${outputPath}"`;
-      } else {
-        cmd = `"${ffmpegPath}" -y -f concat -safe 0 -i "${concatListFile}" -c copy "${outputPath}"`;
-      }
-      execSync(cmd, { stdio: ["ignore", "pipe", "pipe"] });
+      const ffArgs = (soundtrackPath && fs.existsSync(soundtrackPath))
+        ? ["-y", "-f", "concat", "-safe", "0", "-i", concatListFile, "-i", soundtrackPath, "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", outputPath]
+        : ["-y", "-f", "concat", "-safe", "0", "-i", concatListFile, "-c", "copy", outputPath];
+      execFileSync(ffmpegPath, ffArgs, { stdio: ["ignore", "pipe", "pipe"] });
     } catch (concatErr) {
-      let inputs = resolvedPaths.map(p => `-i "${p}"`).join(" ");
-      let filterInputs = resolvedPaths.map((_, idx) => `[${idx}:v:0]`).join("");
-      let filter = `${filterInputs}concat=n=${resolvedPaths.length}:v=1:a=0[outv]`;
-      let cmd;
-      if (soundtrackPath && fs.existsSync(soundtrackPath)) {
-        inputs += ` -i "${soundtrackPath}"`;
-        cmd = `"${ffmpegPath}" -y ${inputs} -filter_complex "${filter}" -map "[outv]" -map ${resolvedPaths.length}:a -c:v libx264 -pix_fmt yuv420p -preset fast -crf 18 -c:a aac -b:a 192k -shortest "${outputPath}"`;
-      } else {
-        cmd = `"${ffmpegPath}" -y ${inputs} -filter_complex "${filter}" -map "[outv]" -c:v libx264 -pix_fmt yuv420p -preset fast -crf 18 "${outputPath}"`;
-      }
-      execSync(cmd, { stdio: ["ignore", "pipe", "pipe"] });
+      const inputArgs = resolvedPaths.flatMap(p => ["-i", p]);
+      const filterInputs = resolvedPaths.map((_, idx) => `[${idx}:v:0]`).join("");
+      const filter = `${filterInputs}concat=n=${resolvedPaths.length}:v=1:a=0[outv]`;
+      const ffArgs = (soundtrackPath && fs.existsSync(soundtrackPath))
+        ? ["-y", ...inputArgs, "-i", soundtrackPath, "-filter_complex", filter, "-map", "[outv]", "-map", `${resolvedPaths.length}:a`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-shortest", outputPath]
+        : ["-y", ...inputArgs, "-filter_complex", filter, "-map", "[outv]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "18", outputPath];
+      execFileSync(ffmpegPath, ffArgs, { stdio: ["ignore", "pipe", "pipe"] });
     } finally {
       if (fs.existsSync(concatListFile)) {
         try { fs.unlinkSync(concatListFile); } catch {}
@@ -660,7 +653,7 @@ function stitchVideoSequence({
     const xfadeType = transition === "fade_black" ? "fadeblack" : "fade";
 
     let filterGraph = "";
-    let inputs = resolvedPaths.map(p => `-i "${p}"`).join(" ");
+    const inputArgs = resolvedPaths.flatMap(p => ["-i", p]);
     let currentDuration = durations[0];
     let lastLabel = "0:v";
 
@@ -675,14 +668,10 @@ function stitchVideoSequence({
       filterGraph = filterGraph.slice(0, -1);
     }
 
-    let cmd;
-    if (soundtrackPath && fs.existsSync(soundtrackPath)) {
-      inputs += ` -i "${soundtrackPath}"`;
-      cmd = `"${ffmpegPath}" -y ${inputs} -filter_complex "${filterGraph}" -map "[${lastLabel}]" -map ${resolvedPaths.length}:a -c:v libx264 -pix_fmt yuv420p -preset fast -crf 18 -c:a aac -b:a 192k -shortest "${outputPath}"`;
-    } else {
-      cmd = `"${ffmpegPath}" -y ${inputs} -filter_complex "${filterGraph}" -map "[${lastLabel}]" -c:v libx264 -pix_fmt yuv420p -preset fast -crf 18 "${outputPath}"`;
-    }
-    execSync(cmd, { stdio: ["ignore", "pipe", "pipe"] });
+    const ffArgs = (soundtrackPath && fs.existsSync(soundtrackPath))
+      ? ["-y", ...inputArgs, "-i", soundtrackPath, "-filter_complex", filterGraph, "-map", `[${lastLabel}]`, "-map", `${resolvedPaths.length}:a`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-shortest", outputPath]
+      : ["-y", ...inputArgs, "-filter_complex", filterGraph, "-map", `[${lastLabel}]`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "18", outputPath];
+    execFileSync(ffmpegPath, ffArgs, { stdio: ["ignore", "pipe", "pipe"] });
   }
 
   const stats = fs.statSync(outputPath);
@@ -1269,13 +1258,13 @@ async function clickFlowSubmit(flowPage) {
       };
     }
 
-    const { execSync } = require("child_process");
+    const { execFileSync } = require("child_process");
     try {
-      const cmd = videoLoop
-        ? `"${ffmpegPath}" -y -stream_loop -1 -i "${videoPath}" -i "${audioPath}" -c:v copy -c:a aac -b:a 192k -shortest "${outputPath}"`
-        : `"${ffmpegPath}" -y -i "${videoPath}" -i "${audioPath}" -c:v copy -c:a aac -b:a 192k -shortest "${outputPath}"`;
+      const ffArgs = videoLoop
+        ? ["-y", "-stream_loop", "-1", "-i", videoPath, "-i", audioPath, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", outputPath]
+        : ["-y", "-i", videoPath, "-i", audioPath, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", outputPath];
 
-      execSync(cmd, { stdio: ["ignore", "pipe", "pipe"] });
+      execFileSync(ffmpegPath, ffArgs, { stdio: ["ignore", "pipe", "pipe"] });
 
       const stats = fs.statSync(outputPath);
       const sizeMB = (stats.size / (1024 * 1024)).toFixed(2);
